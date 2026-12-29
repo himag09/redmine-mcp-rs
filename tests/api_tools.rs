@@ -1308,18 +1308,18 @@ async fn find_issue_ids_fields_and_filters_work() {
     let result = call(&app, "find_issues", json!({
         "issue_ids":[1,2],"fields":["id","subject"],"fixed_version_id":3,"parent_id":4,
         "due_from":"2026-01-01","due_to":"2026-01-31","updated_since":"2026-01-01","updated_to":"2026-02-01",
-        "status_ids":[1,"open"]
+        "status_ids":[2,7]
     })).await;
     assert_eq!(result["issues"][0]["subject"], json!("A"));
     assert!(result["issues"][0].get("description").is_none());
     let r = mock.last_request();
     assert_eq!(r.query_value("issue_id").as_deref(), Some("1,2"));
-    assert_eq!(r.query_value("status_id").as_deref(), Some("1,open"));
+    assert_eq!(r.query_value("status_id").as_deref(), Some("2|7"));
     assert_eq!(r.query_value("fixed_version_id").as_deref(), Some("3"));
     assert_eq!(r.query_value("parent_id").as_deref(), Some("4"));
     assert_eq!(
         r.query_value("due_date").as_deref(),
-        Some("><2026-01-01|2026-01-31")
+        Some("><2025-12-31|2026-01-30")
     );
     assert_eq!(
         r.query_value("updated_on").as_deref(),
@@ -1459,4 +1459,157 @@ async fn time_list_and_summary_include_issue_title_and_group_users() {
     )
     .await;
     assert_eq!(users["rows"][0]["user_name"], json!("Ana"));
+}
+
+#[tokio::test]
+async fn status_ids_rejects_keywords_when_multiple() {
+    let mock = MockRedmine::new(|_| MockResponse::json(500, "{}"));
+    let app = test_app(&mock, false);
+    for value in [json!([1, "open"]), json!([2, "*"]), json!([3, "closed"])] {
+        assert!(
+            tools::call(&app, "find_issues", json!({"status_ids":value}))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(mock.request_count(), 0);
+}
+
+#[tokio::test]
+async fn issue_ids_use_their_count_as_default_limit_and_report_missing() {
+    let mock = MockRedmine::new(|_| {
+        MockResponse::json(
+            200,
+            r#"{"issues":[{"id":1,"subject":"A"}],"total_count":1,"offset":0,"limit":2}"#,
+        )
+    });
+    let app = test_app(&mock, false);
+    let result = call(
+        &app,
+        "find_issues",
+        json!({"issue_ids":[1,2],"fields":["id"]}),
+    )
+    .await;
+    assert_eq!(result["issues"][0]["id"], json!(1));
+    assert_eq!(result["missing_ids"], json!([2]));
+    assert_eq!(
+        mock.last_request().query_value("limit").as_deref(),
+        Some("2")
+    );
+}
+
+#[tokio::test]
+async fn update_description_hides_text_and_ignores_line_ending_difference() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let gets_router = Arc::clone(&gets);
+    let mock =
+        MockRedmine::new(
+            move |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/issues/5.json") => {
+                    let body = if gets_router.fetch_add(1, Ordering::SeqCst) == 0 {
+                        r#"{"issue":{"id":5,"subject":"Issue","description":"viejo\r\ntexto"}}"#
+                    } else {
+                        r#"{"issue":{"id":5,"subject":"Issue","description":"nuevo\r\ntexto"}}"#
+                    };
+                    MockResponse::json(200, body)
+                }
+                ("PUT", "/issues/5.json") => MockResponse::empty(204),
+                _ => MockResponse::json(404, "{}"),
+            },
+        );
+    let app = test_app(&mock, false);
+    let result = call(
+        &app,
+        "update_issue",
+        json!({"issue_id":5,"description":"nuevo\ntexto"}),
+    )
+    .await;
+    assert_eq!(result["changes"]["description"], json!({"changed":true}));
+    assert!(result["warnings"].as_array().unwrap().is_empty());
+    assert!(!result.to_string().contains("viejo"));
+    assert!(!result.to_string().contains("nuevo"));
+}
+
+#[tokio::test]
+async fn versions_status_is_filtered_client_side_and_count_adjusted() {
+    let mock = MockRedmine::new(|_| {
+        MockResponse::json(
+            200,
+            r#"{"versions":[{"id":1,"name":"open","status":"open"},{"id":2,"name":"closed","status":"closed"}],"total_count":2}"#,
+        )
+    });
+    let app = test_app(&mock, false);
+    let result = call(
+        &app,
+        "get_project_versions",
+        json!({"project_id":11,"status":"open"}),
+    )
+    .await;
+    assert_eq!(result["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(result["versions"][0]["name"], json!("open"));
+    assert_eq!(result["total_count"], json!(1));
+}
+
+#[tokio::test]
+async fn binary_attachment_omits_base64_and_long_text_is_truncated() {
+    let long = "x".repeat(100_001);
+    let mock = MockRedmine::new(move |request| match request.path.as_str() {
+        "/attachments/10.json" => MockResponse::json(
+            200,
+            r#"{"attachment":{"id":10,"filename":"a.bin","content_type":"application/octet-stream","content_url":"/attachments/download/10/a.bin","filesize":4}}"#,
+        ),
+        "/attachments/download/10/a.bin" => MockResponse {
+            status: 200,
+            content_type: "application/octet-stream".into(),
+            body: "DATA".into(),
+            headers: vec![],
+        },
+        "/attachments/11.json" => MockResponse::json(
+            200,
+            r#"{"attachment":{"id":11,"filename":"a.txt","content_type":"text/plain","content_url":"/attachments/download/11/a.txt","filesize":100001}}"#,
+        ),
+        "/attachments/download/11/a.txt" => MockResponse {
+            status: 200,
+            content_type: "text/plain".into(),
+            body: long.clone(),
+            headers: vec![],
+        },
+        _ => MockResponse::json(404, "{}"),
+    });
+    let app = test_app(&mock, false);
+    let binary = call(&app, "get_attachment", json!({"attachment_id":10})).await;
+    assert!(binary.get("data_base64").is_none());
+    assert_eq!(binary["attachment"]["filename"], json!("a.bin"));
+    let text = call(&app, "get_attachment", json!({"attachment_id":11})).await;
+    assert_eq!(text["__mcp_content"][0]["type"], json!("text"));
+    assert!(
+        text["__mcp_content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("truncated at 100000")
+    );
+}
+
+#[tokio::test]
+async fn find_issues_warns_about_unknown_fields() {
+    let mock = MockRedmine::new(|_| {
+        MockResponse::json(
+            200,
+            r#"{"issues":[{"id":1,"subject":"A"}],"total_count":1,"offset":0,"limit":25}"#,
+        )
+    });
+    let app = test_app(&mock, false);
+    let result = call(
+        &app,
+        "find_issues",
+        json!({"fields":["id","does_not_exist"]}),
+    )
+    .await;
+    assert_eq!(result["issues"][0].get("subject"), None);
+    assert!(
+        result["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("does_not_exist")
+    );
 }

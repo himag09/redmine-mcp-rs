@@ -24,9 +24,9 @@ cargo test --locked -- --nocapture        # show stdout from failing tests
 | --- | --- | ---: | --- |
 | Unit | `src/**` `#[cfg(test)]` modules | 53 | none |
 | CLI | `src/main.rs` tests | 1 | none |
-| Integration | `tests/api_tools.rs` | 49 | localhost mock only |
+| Integration | `tests/api_tools.rs` | 55 | localhost mock only |
 | End-to-end | `tests/stdio.rs` | 14 | localhost mock only |
-| **Total** | | **117** | |
+| **Total** | | **123** | |
 
 Counts are from the current suite; use `cargo test --locked` to see the exact
 numbers on your checkout.

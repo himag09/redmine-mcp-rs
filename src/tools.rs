@@ -444,11 +444,19 @@ async fn get_attachment(app: &App, args: Value) -> Result<Value> {
             .iter()
             .any(|ext| filename.to_ascii_lowercase().ends_with(&format!(".{ext}")));
     if is_text && let Ok(text) = String::from_utf8(bytes.clone()) {
+        let mut chars = text.chars();
+        let truncated: String = chars.by_ref().take(100_000).collect();
+        if chars.next().is_some() {
+            return Ok(json!({"__mcp_content":[
+                {"type":"text","text":truncated},
+                {"type":"text","text":"[truncated at 100000 characters]"}
+            ]}));
+        }
         return Ok(json!({"__mcp_content":[{"type":"text","text":text}]}));
     }
-    Ok(
-        json!({"attachment":meta,"encoding":"base64","data_base64":base64::engine::general_purpose::STANDARD.encode(&bytes)}),
-    )
+    // Binary payloads are intentionally not inlined: a 10 MiB attachment
+    // becomes >13 MiB of base64 and would blow up the tool response.
+    Ok(json!({"attachment":meta}))
 }
 
 async fn transition_issue(app: &App, args: Value) -> Result<Value> {
@@ -510,8 +518,30 @@ async fn find_issues(app: &App, args: Value) -> Result<Value> {
     let args: FindIssuesArgs = parse_args("find_issues", args)?;
     let query = build_issue_query(&args)?;
     let mut response = app.client.find_issues(&query).await?;
+    if let Some(ids) = &args.issue_ids {
+        let found: BTreeSet<u64> = response
+            .get("issues")
+            .and_then(Value::as_array)
+            .map(|issues| {
+                issues
+                    .iter()
+                    .filter_map(|i| i.get("id").and_then(Value::as_u64))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| !found.contains(id))
+            .collect();
+        response["missing_ids"] = json!(missing);
+    }
     if let Some(fields) = &args.fields {
-        project_issue_fields(&mut response, fields)?;
+        let unknown = project_issue_fields(&mut response, fields)?;
+        if !unknown.is_empty() {
+            response["warnings"] =
+                json!([format!("unknown fields ignored: {}", unknown.join(", "))]);
+        }
     }
     Ok(response)
 }
@@ -567,9 +597,22 @@ async fn get_project_versions(app: &App, args: Value) -> Result<Value> {
             Some(value)
         }
     };
-    app.client
+    let mut response = app
+        .client
         .get_project_versions(args.project_id, status.as_deref())
-        .await
+        .await?;
+    if let Some(status) = &status
+        && let Some(versions) = response.get_mut("versions").and_then(Value::as_array_mut)
+    {
+        versions.retain(|version| {
+            version
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(status))
+        });
+        response["total_count"] = json!(versions.len());
+    }
+    Ok(response)
 }
 
 async fn get_project_categories(app: &App, args: Value) -> Result<Value> {
@@ -739,6 +782,14 @@ fn comparable(field: &str, value: &Value) -> Value {
     if field.ends_with("_date") && value == &json!("") {
         return Value::Null;
     }
+    if field == "description" {
+        if let Some(text) = value.as_str() {
+            return json!(text.replace("\r\n", "\n").replace('\r', "\n"));
+        }
+        if value.is_null() {
+            return json!("");
+        }
+    }
     value.clone()
 }
 
@@ -759,6 +810,16 @@ fn short_issue_result(
                 .map(|a| issue_field_value(a, field))
                 .unwrap_or(Value::Null)
         };
+        if *field == "description" {
+            changes.insert(field.to_string(), json!({"changed": true}));
+            if let Some(issue) = after
+                && comparable(field, requested)
+                    != comparable(field, &issue_field_value(issue, field))
+            {
+                warnings.push("description: requested change was not applied".to_string());
+            }
+            continue;
+        }
         if !matches!(*field, "notes" | "private_notes") && after.is_some() {
             let ok = match *field {
                 "custom_fields" | "watcher_user_ids" => true,
@@ -1579,12 +1640,51 @@ fn status_filter_value(status: &StatusFilter) -> Result<String> {
     }
 }
 
-fn project_issue_fields(response: &mut Value, fields: &[String]) -> Result<()> {
+const ISSUE_FIELDS: &[&str] = &[
+    "id",
+    "project",
+    "tracker",
+    "status",
+    "priority",
+    "author",
+    "assigned_to",
+    "subject",
+    "description",
+    "start_date",
+    "due_date",
+    "done_ratio",
+    "estimated_hours",
+    "spent_hours",
+    "total_estimated_hours",
+    "total_spent_hours",
+    "created_on",
+    "updated_on",
+    "closed_on",
+    "custom_fields",
+    "attachments",
+    "journals",
+    "relations",
+    "children",
+    "changesets",
+    "parent",
+    "fixed_version",
+    "category",
+    "is_private",
+    "watchers",
+    "allowed_statuses",
+];
+
+fn project_issue_fields(response: &mut Value, fields: &[String]) -> Result<Vec<String>> {
     if fields.is_empty() || fields.len() > 100 || fields.iter().any(|f| f.trim().is_empty()) {
         return Err(Error::validation(
             "fields must contain 1 to 100 non-empty names",
         ));
     }
+    let unknown: Vec<String> = fields
+        .iter()
+        .filter(|field| !ISSUE_FIELDS.contains(&field.as_str()))
+        .cloned()
+        .collect();
     let wanted: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
     if let Some(issues) = response.get_mut("issues").and_then(Value::as_array_mut) {
         for issue in issues {
@@ -1593,7 +1693,7 @@ fn project_issue_fields(response: &mut Value, fields: &[String]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(unknown)
 }
 
 fn sanitize_issue_journals(issue: &mut Value, notes_only: bool) {
@@ -1682,13 +1782,23 @@ fn build_issue_query(args: &FindIssuesArgs) -> Result<Vec<(String, String)>> {
         if statuses.is_empty() {
             return Err(Error::validation("status_ids must not be empty"));
         }
+        if statuses.len() > 1
+            && statuses
+                .iter()
+                .any(|status| matches!(status, StatusFilter::Keyword(_)))
+        {
+            return Err(Error::validation(
+                "status_ids with multiple values must be numeric; open, closed and * cannot be combined",
+            ));
+        }
+        // Redmine's list filter separator is `|`, not `,` (a comma returns HTTP 500).
         query.push((
             "status_id".to_string(),
             statuses
                 .iter()
                 .map(status_filter_value)
                 .collect::<Result<Vec<_>>>()?
-                .join(","),
+                .join("|"),
         ));
         has_status = true;
     }
@@ -1729,6 +1839,7 @@ fn build_issue_query(args: &FindIssuesArgs) -> Result<Vec<(String, String)>> {
         args.due_from.as_deref(),
         "due_to",
         args.due_to.as_deref(),
+        true,
     )?;
     if let Some(value) = due_range {
         query.push(("due_date".to_string(), value));
@@ -1738,6 +1849,7 @@ fn build_issue_query(args: &FindIssuesArgs) -> Result<Vec<(String, String)>> {
         args.updated_since.as_deref(),
         "updated_to",
         args.updated_to.as_deref(),
+        false,
     )?;
     if let Some(value) = updated_range {
         query.push(("updated_on".to_string(), value));
@@ -1745,7 +1857,12 @@ fn build_issue_query(args: &FindIssuesArgs) -> Result<Vec<(String, String)>> {
     if let Some(sort) = &args.sort {
         query.push(("sort".to_string(), validate_sort(sort)?));
     }
-    query.push(("limit".to_string(), validate_limit(args.limit)?.to_string()));
+    let limit = match args.limit {
+        Some(limit) => validate_limit(Some(limit))?,
+        None if args.issue_ids.is_some() => args.issue_ids.as_ref().map_or(0, Vec::len) as u32,
+        None => validate_limit(None)?,
+    };
+    query.push(("limit".to_string(), limit.to_string()));
     query.push(("offset".to_string(), args.offset.unwrap_or(0).to_string()));
     Ok(query)
 }
@@ -1755,6 +1872,7 @@ fn date_range(
     from: Option<&str>,
     name_to: &str,
     to: Option<&str>,
+    shift_due: bool,
 ) -> Result<Option<String>> {
     if let Some(date) = from {
         validate_date(name_from, date)?;
@@ -1769,12 +1887,72 @@ fn date_range(
             "{name_from} must be on or before {name_to}"
         )));
     }
-    Ok(match (from, to) {
+    let from = from.map(|date| {
+        if shift_due {
+            sub_one_day(date)
+        } else {
+            date.to_string()
+        }
+    });
+    let to = to.map(|date| {
+        if shift_due {
+            sub_one_day(date)
+        } else {
+            date.to_string()
+        }
+    });
+    Ok(match (from.as_deref(), to.as_deref()) {
         (Some(f), Some(t)) => Some(format!("><{f}|{t}")),
         (Some(f), None) => Some(format!(">={f}")),
         (None, Some(t)) => Some(format!("<={t}")),
         (None, None) => None,
     })
+}
+
+/// Redmine's `due_date` filter shifts its boundaries by one day on the
+/// configured instance (the API converts the boundary to UTC before comparing).
+/// Subtract one day from each supplied boundary; `updated_on` does not need it.
+fn sub_one_day(date: &str) -> String {
+    let (year, month, day) = parse_date(date);
+    let mut days = days_from_civil(year, month, day) - 1;
+    let (year, month, day) = civil_from_days(&mut days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn parse_date(date: &str) -> (i64, u32, u32) {
+    let mut parts = date.split('-');
+    (
+        parts.next().unwrap_or("0").parse().unwrap_or(0),
+        parts.next().unwrap_or("1").parse().unwrap_or(1),
+        parts.next().unwrap_or("1").parse().unwrap_or(1),
+    )
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(days: &mut i64) -> (i64, u32, u32) {
+    let z = *days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
 }
 
 fn build_search_query(args: &SearchArgs) -> Result<Vec<(String, String)>> {

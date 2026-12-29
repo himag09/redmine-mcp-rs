@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## 1.6.1 - 2026-12-29
+
+### Fixed
+
+- `find_issues`: use `|` for multiple `status_ids`, reject keyword combinations,
+  shift `due_date` boundaries by one day (Redmine UTC behavior), default the
+  limit to the number of `issue_ids`, and report `missing_ids`.
+- `get_project_versions`: filter by `status` client-side and adjust `total_count`.
+- `update_issue`/`bulk_update_issues`: compare descriptions with normalized line
+  endings; description changes return only `{"changed": true}`.
+- `get_attachment`: binary responses omit base64 data; text is capped at 100,000
+  characters with a warning.
+- `find_issues` warns about unknown `fields` names.
+- Tests now cover 123 cases.
+
 ## 1.6.0 - 2026-12-29
 
 ### Added
