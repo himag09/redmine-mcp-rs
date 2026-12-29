@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## 1.6.2 - 2026-12-29
+
+### Security
+
+- Update `serde_json` from 1.0.154 to 1.0.157 and `url` from 2.5.8 to
+  2.5.9 to address four RustSec advisories.
+
 ## 1.6.1 - 2026-12-29
 
 ### Fixed
