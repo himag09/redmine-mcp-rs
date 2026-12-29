@@ -188,17 +188,20 @@ async fn update_issue_sends_only_provided_fields_and_refetches() {
     .await;
 
     assert_eq!(result["subject"], json!("New"));
-    assert_eq!(result["status"]["name"], json!("In Progress"));
+    assert_eq!(result["changes"]["subject"]["after"], json!("New"));
+    assert_eq!(result["changes"]["notes"]["after"], json!("Done"));
+    assert_eq!(result["changes"]["private_notes"]["after"], json!(true));
 
     let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].method, "PUT");
-    let body = requests[0].json_body();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[1].method, "PUT");
+    let body = requests[1].json_body();
     assert_eq!(body["issue"]["subject"], json!("New"));
     assert_eq!(body["issue"]["notes"], json!("Done"));
     assert_eq!(body["issue"]["private_notes"], json!(true));
     assert!(body["issue"].get("description").is_none());
-    assert_eq!(requests[1].method, "GET");
+    assert_eq!(requests[2].method, "GET");
 }
 
 #[tokio::test]
@@ -216,13 +219,24 @@ async fn update_without_changes_does_not_call_redmine() {
 
 #[tokio::test]
 async fn update_reports_success_when_refetch_fails_but_never_retries_the_write() {
-    let mock = MockRedmine::new(
-        |request| match (request.method.as_str(), request.path.as_str()) {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let gets_router = Arc::clone(&gets);
+    let mock = MockRedmine::new(move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
             ("PUT", "/issues/5.json") => MockResponse::empty(204),
-            ("GET", "/issues/5.json") => MockResponse::json(500, r#"{"error":"boom"}"#),
+            ("GET", "/issues/5.json") => {
+                if gets_router.fetch_add(1, Ordering::SeqCst) == 0 {
+                    MockResponse::json(
+                        200,
+                        r#"{"issue":{"id":5,"subject":"Old","status":{"id":2,"name":"In Progress"}}}"#,
+                    )
+                } else {
+                    MockResponse::json(500, r#"{"error":"boom"}"#)
+                }
+            }
             _ => MockResponse::json(404, "{}"),
-        },
-    );
+        }
+    });
     let app = test_app(&mock, false);
 
     let result = call(
@@ -232,12 +246,13 @@ async fn update_reports_success_when_refetch_fails_but_never_retries_the_write()
     )
     .await;
 
-    assert_eq!(result["succeeded"], json!(true));
+    assert_eq!(result["id"], json!(5));
     assert!(
-        result["warning"]
-            .as_str()
-            .expect("warning")
-            .contains("could not be re-read")
+        result["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("could not be re-read"))
     );
     assert_eq!(
         mock.requests()
@@ -398,7 +413,8 @@ async fn does_not_retry_writes() {
     .expect_err("write must fail");
 
     assert!(error.to_string().contains("503"));
-    assert_eq!(mock.request_count(), 1);
+    assert_eq!(mock.request_count(), 3);
+    assert!(mock.requests().iter().all(|r| r.method == "GET"));
 }
 
 #[tokio::test]
@@ -886,9 +902,13 @@ async fn list_time_entries_reads_hours_and_comments() {
     assert!(result["time_entries"][0].get("user").is_none());
     assert!(result["time_entries"][0].get("created_on").is_none());
 
-    let request = mock.last_request();
+    let request = mock
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|r| r.path == "/time_entries.json")
+        .unwrap();
     assert_eq!(request.method, "GET");
-    assert_eq!(request.path, "/time_entries.json");
     assert_eq!(request.query_value("issue_id").as_deref(), Some("42"));
     assert_eq!(request.query_value("limit").as_deref(), Some("10"));
     assert_eq!(request.query_value("offset").as_deref(), Some("5"));
@@ -1101,7 +1121,12 @@ async fn list_time_entries_supports_global_filters_and_compacts_rows() {
     assert_eq!(result["time_entries"][0]["issue_id"], json!(42));
     assert_eq!(result["total_count"], json!(1));
     assert!(result["time_entries"][0].get("user").is_none());
-    let request = mock.last_request();
+    let request = mock
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|r| r.path == "/time_entries.json")
+        .unwrap();
     assert!(request.query_value("from").is_none());
     assert!(request.query_value("to").is_none());
     assert_eq!(request.query_value("user_id").as_deref(), Some("35"));
@@ -1171,7 +1196,7 @@ async fn get_time_summary_groups_by_issue_and_paginates() {
     assert_eq!(result["total_entries"], json!(2));
     assert_eq!(result["rows"][0]["issue_id"], json!(42));
     assert_eq!(result["rows"][0]["hours"], json!(10.0));
-    assert_eq!(mock.request_count(), 2);
+    assert_eq!(mock.request_count(), 3);
 }
 
 #[tokio::test]
@@ -1268,4 +1293,170 @@ async fn search_rejects_invalid_arguments_before_http() {
     }
 
     assert_eq!(mock.request_count(), 0);
+}
+
+#[tokio::test]
+async fn find_issue_ids_fields_and_filters_work() {
+    let mock = MockRedmine::new(|request| match request.method.as_str() {
+        "GET" => MockResponse::json(
+            200,
+            r#"{"issues":[{"id":1,"subject":"A","description":"long","status":{"id":2}},{"id":2,"subject":"B","description":"x"}],"total_count":2,"offset":0,"limit":25}"#,
+        ),
+        _ => MockResponse::json(404, "{}"),
+    });
+    let app = test_app(&mock, false);
+    let result = call(&app, "find_issues", json!({
+        "issue_ids":[1,2],"fields":["id","subject"],"fixed_version_id":3,"parent_id":4,
+        "due_from":"2026-01-01","due_to":"2026-01-31","updated_since":"2026-01-01","updated_to":"2026-02-01",
+        "status_ids":[1,"open"]
+    })).await;
+    assert_eq!(result["issues"][0]["subject"], json!("A"));
+    assert!(result["issues"][0].get("description").is_none());
+    let r = mock.last_request();
+    assert_eq!(r.query_value("issue_id").as_deref(), Some("1,2"));
+    assert_eq!(r.query_value("status_id").as_deref(), Some("1,open"));
+    assert_eq!(r.query_value("fixed_version_id").as_deref(), Some("3"));
+    assert_eq!(r.query_value("parent_id").as_deref(), Some("4"));
+    assert_eq!(
+        r.query_value("due_date").as_deref(),
+        Some("><2026-01-01|2026-01-31")
+    );
+    assert_eq!(
+        r.query_value("updated_on").as_deref(),
+        Some("><2026-01-01|2026-02-01")
+    );
+}
+
+#[tokio::test]
+async fn read_issue_journal_sanitization_and_versions_status() {
+    let mock = MockRedmine::new(|request| match request.path.as_str() {
+        "/issues/5.json" => MockResponse::json(
+            200,
+            r#"{"issue":{"id":5,"journals":[{"id":1,"notes":"hola","user":{"id":1},"created_on":"x","details":[]},{"id":2,"notes":"","details":[{"property":"attr","name":"description","old_value":"secret-old","new_value":"secret-new"}]}]}}"#,
+        ),
+        "/projects/11/versions.json" => MockResponse::json(
+            200,
+            r#"{"versions":[{"id":1,"name":"v1","status":"open"}]}"#,
+        ),
+        _ => MockResponse::json(404, "{}"),
+    });
+    let app = test_app(&mock, false);
+    let issue = call(
+        &app,
+        "read_issue",
+        json!({"issue_id":5,"include":["journals"]}),
+    )
+    .await;
+    assert_eq!(issue["journals"][1]["details"][0]["changed"], json!(true));
+    assert!(
+        issue["journals"][1]["details"][0]
+            .get("old_value")
+            .is_none()
+    );
+    let only = call(
+        &app,
+        "read_issue",
+        json!({"issue_id":5,"include":["journals"],"notes_only":true}),
+    )
+    .await;
+    assert_eq!(only["journals"].as_array().unwrap().len(), 1);
+    assert!(only["journals"][0].get("details").is_none());
+    let versions = call(
+        &app,
+        "get_project_versions",
+        json!({"project_id":11,"status":"open"}),
+    )
+    .await;
+    assert_eq!(versions["versions"][0]["name"], json!("v1"));
+    assert_eq!(
+        mock.last_request().query_value("status").as_deref(),
+        Some("open")
+    );
+}
+
+#[tokio::test]
+async fn bulk_update_continues_after_one_failure() {
+    let mock = MockRedmine::new(
+        |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/issues/1.json") => MockResponse::json(
+                200,
+                r#"{"issue":{"id":1,"subject":"Old","status":{"id":2}}}"#,
+            ),
+            ("GET", "/issues/2.json") => {
+                MockResponse::json(200, r#"{"issue":{"id":2,"subject":"Old"}}"#)
+            }
+            ("PUT", "/issues/1.json") => MockResponse::empty(204),
+            ("PUT", "/issues/2.json") => MockResponse::json(422, r#"{"errors":["invalid"]}"#),
+            _ => MockResponse::json(404, "{}"),
+        },
+    );
+    let app = test_app(&mock, false);
+    let result = call(
+        &app,
+        "bulk_update_issues",
+        json!({"updates":[{"issue_id":1,"subject":"New"},{"issue_id":2,"subject":"New"}]}),
+    )
+    .await;
+    assert_eq!(result["succeeded"], json!(1));
+    assert_eq!(result["failed"], json!(1));
+    assert_eq!(result["results"][0]["ok"], json!(true));
+    assert_eq!(result["results"][1]["ok"], json!(false));
+}
+
+#[tokio::test]
+async fn get_attachment_returns_image_content_block() {
+    let mock = MockRedmine::new(|request| match request.path.as_str() {
+        "/attachments/9.json" => MockResponse::json(
+            200,
+            r#"{"attachment":{"id":9,"filename":"a.png","content_type":"image/png","content_url":"/attachments/download/9/a.png","filesize":4}}"#,
+        ),
+        "/attachments/download/9/a.png" => MockResponse {
+            status: 200,
+            content_type: "image/png".into(),
+            body: "PNG!".into(),
+            headers: vec![],
+        },
+        _ => MockResponse::json(404, "{}"),
+    });
+    let app = test_app(&mock, false);
+    let result = call(&app, "get_attachment", json!({"attachment_id":9})).await;
+    assert_eq!(result["__mcp_content"][0]["type"], json!("image"));
+    assert_eq!(result["__mcp_content"][0]["mimeType"], json!("image/png"));
+}
+
+#[tokio::test]
+async fn time_list_and_summary_include_issue_title_and_group_users() {
+    let mock = MockRedmine::new(|request| match request.path.as_str() {
+        "/time_entries.json" => MockResponse::json(
+            200,
+            r#"{"time_entries":[{"id":1,"issue":{"id":42},"hours":2,"spent_on":"2026-11-01","user":{"id":35,"name":"Ana"},"activity":{"id":9,"name":"Dev"}}],"total_count":1,"offset":0,"limit":100}"#,
+        ),
+        "/issues.json" => MockResponse::json(
+            200,
+            r#"{"issues":[{"id":42,"subject":"Tarea 42"}],"total_count":1,"offset":0,"limit":100}"#,
+        ),
+        _ => MockResponse::json(404, "{}"),
+    });
+    let app = test_app(&mock, false);
+    let list = call(
+        &app,
+        "list_time_entries",
+        json!({"from":"2026-11-01","to":"2026-11-01","limit":10}),
+    )
+    .await;
+    assert_eq!(list["time_entries"][0]["issue_subject"], json!("Tarea 42"));
+    let summary = call(
+        &app,
+        "get_time_summary",
+        json!({"from":"2026-11-01","to":"2026-11-01","group_by":"issue"}),
+    )
+    .await;
+    assert_eq!(summary["rows"][0]["issue_subject"], json!("Tarea 42"));
+    let users = call(
+        &app,
+        "get_time_summary",
+        json!({"from":"2026-11-01","to":"2026-11-01","group_by":"user"}),
+    )
+    .await;
+    assert_eq!(users["rows"][0]["user_name"], json!("Ana"));
 }

@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## 1.6.0 - 2026-12-29
+
+### Added
+
+- `find_issues`: `issue_ids`, `fields`, `fixed_version_id`, `parent_id`,
+  `due_from`, `due_to`, `updated_to` and multiple `status_ids`.
+- Short before/after responses for `update_issue` and `transition_issue`, with
+  warnings when a requested field was not applied.
+- `get_attachment` (image/text/binary) and `bulk_update_issues`.
+- `update_time_entry` can move an entry with `issue_id`; time listings and
+  summaries include issue subjects; summaries group by user or activity.
+- `read_issue`: `notes_only` and description diffs without old/new text.
+- `get_project_versions`: `status` filter.
+- Tests now cover 117 cases.
+
 ## 1.5.0 - 2026-11-19
 
 ### Added

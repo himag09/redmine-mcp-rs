@@ -57,9 +57,9 @@ Rust, Cargo and a compiler are not required for these binaries.
 For example, on Apple Silicon macOS:
 
 ```bash
-shasum -a 256 -c redmine-mcp-rs-v1.5.0-aarch64-apple-darwin.sha256
-tar -xzf redmine-mcp-rs-v1.5.0-aarch64-apple-darwin.tar.gz
-./redmine-mcp-rs-v1.5.0-aarch64-apple-darwin/redmine-mcp-rs --version
+shasum -a 256 -c redmine-mcp-rs-v1.6.0-aarch64-apple-darwin.sha256
+tar -xzf redmine-mcp-rs-v1.6.0-aarch64-apple-darwin.tar.gz
+./redmine-mcp-rs-v1.6.0-aarch64-apple-darwin/redmine-mcp-rs --version
 ```
 
 macOS artifacts are not code-signed; Gatekeeper may require right-click → Open or
@@ -158,7 +158,7 @@ minimal `PATH`, so a bare `redmine-mcp-rs` may not resolve.
 ```
 
 Set `REDMINE_READ_ONLY=true` when the client only needs to read. It removes the
-twelve write tools from `tools/list` and rejects direct calls to them.
+thirteen write tools from `tools/list` and rejects direct calls to them.
 
 ## Tools
 
@@ -174,12 +174,14 @@ twelve write tools from `tools/list` and rejects direct calls to them.
 | `list_trackers_statuses` | read | List trackers and issue statuses. |
 | `get_project_versions` | read | List a project's versions (milestones). |
 | `get_project_categories` | read | List a project's issue categories. |
+| `get_attachment` | read | Download an attachment from the configured Redmine (images as MCP image content). |
 | `get_metadata` | read | Projects, trackers, statuses, users, priorities and time entry activities in one call. |
 | `create_issue` | **write** | Create an issue. |
 | `update_issue` | **write** | Update fields and/or add a comment. |
 | `add_issue_note` | **write** | Add a comment. |
 | `update_issue_note` | **write** | Edit an existing issue note by journal id. |
 | `delete_issue_note` | **write** | Clear an issue note; Redmine keeps the journal record. |
+| `bulk_update_issues` | **write** | Apply up to 20 issue updates, with per-issue results. |
 | `transition_issue` | **write** | Change the status (workflow rules apply). |
 | `add_attachment` | **write** | Upload one file (base64) and attach it. |
 | `log_time` | **write** | Log spent hours on an issue. |
@@ -223,7 +225,18 @@ can apply their own approval policies.
   text and `delete_issue_note` clears it. Redmine has no REST delete for journals,
   so clearing a note leaves the journal record. Requires Redmine 5.0+ and the
   `edit_issue_notes` permission.
-- **Time entries** are separate from `estimated_hours`. `log_time` requires
+- **Time entries** are separate from `estimated_hours`. `update_time_entry`
+  can move an entry with `issue_id`; listings/summaries include issue subjects, and
+  `get_time_summary` groups by `day`, `issue`, `user` or `activity`.
+- **Attachments.** `get_attachment` downloads only from the configured origin,
+  with a 10 MiB cap. Images become MCP image content; text becomes text; other
+  types return metadata plus base64 data.
+- **Issue reads.** `find_issues` accepts `issue_ids`, top-level `fields`, version,
+  parent, due range, updated-to and multiple statuses. `read_issue` supports
+  `notes_only` and hides description old/new text by default.
+- **Short writes.** `update_issue` and `transition_issue` return the id, subject,
+  updated_on, before/after values for sent fields, and warnings when Redmine
+  ignores a requested value. `log_time` requires
   `activity_id`, logs more than 0 and at most 24 hours, and accepts optional
   `spent_on` and `comments`. `list_time_entries` works globally or filtered by
   `issue_id`, `project_id`, `user_id`, `activity_id`, `from` and `to`, and returns

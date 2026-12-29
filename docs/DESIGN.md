@@ -31,7 +31,7 @@ tools for agents that need to update issues.
 
 ## Tool surface
 
-The server exposes 23 tools: 11 read-only and 12 write tools. The read side covers
+The server exposes 25 tools: 12 read-only and 13 write tools. The read side covers
 projects, issues, search, reference data, versions, categories, time entries
 (including compact summary), and project members. The write side covers issue
 creation, updates, note add/edit/clear, transitions, attachments, time entry
@@ -62,7 +62,7 @@ an end-to-end test that sends a >16 MiB line.
 
 Compatibility was verified with the client DSH uses
 (`@modelcontextprotocol/client` 2.2.0, `versionNegotiation: auto`): the
-handshake succeeded, `tools/list` returned 23 tools and `list_projects` read
+handshake succeeded, `tools/list` returned 25 tools and `list_projects` read
 real Redmine data.
 
 The typed `#[tool_router]`/`schemars` layer of `rmcp` is not used: the explicit

@@ -75,6 +75,7 @@ pub fn is_write(name: &str) -> bool {
             | "delete_issue_relation"
             | "update_issue_note"
             | "delete_issue_note"
+            | "bulk_update_issues"
     )
 }
 
@@ -104,6 +105,8 @@ pub fn is_known(name: &str) -> bool {
             | "get_time_summary"
             | "update_issue_note"
             | "delete_issue_note"
+            | "bulk_update_issues"
+            | "get_attachment"
     )
 }
 
@@ -120,6 +123,7 @@ pub fn specs(read_only: bool) -> Vec<Value> {
         add_issue_note_spec(),
         update_issue_note_spec(),
         delete_issue_note_spec(),
+        bulk_update_issues_spec(),
         transition_issue_spec(),
         find_issues_spec(),
         search_spec(),
@@ -129,6 +133,7 @@ pub fn specs(read_only: bool) -> Vec<Value> {
         delete_time_entry_spec(),
         add_issue_relation_spec(),
         delete_issue_relation_spec(),
+        get_attachment_spec(),
         get_project_versions_spec(),
         get_project_categories_spec(),
         list_project_members_spec(),
@@ -164,6 +169,8 @@ pub async fn call(app: &App, name: &str, args: Value) -> Result<Value> {
         "add_issue_note" => add_issue_note(app, args).await,
         "update_issue_note" => update_issue_note(app, args).await,
         "delete_issue_note" => delete_issue_note(app, args).await,
+        "bulk_update_issues" => bulk_update_issues(app, args).await,
+        "get_attachment" => get_attachment(app, args).await,
         "transition_issue" => transition_issue(app, args).await,
         "find_issues" => find_issues(app, args).await,
         "search" => search(app, args).await,
@@ -192,10 +199,40 @@ async fn create_issue(app: &App, args: Value) -> Result<Value> {
 
 async fn update_issue(app: &App, args: Value) -> Result<Value> {
     let args: UpdateIssueArgs = parse_args("update_issue", args)?;
+    apply_update_issue(app, args).await
+}
+
+async fn apply_update_issue(app: &App, args: UpdateIssueArgs) -> Result<Value> {
     ensure_positive("issue_id", args.issue_id)?;
-    let issue = build_update_issue(&args)?;
-    app.client.update_issue(args.issue_id, &issue).await?;
-    refetch_issue(app, args.issue_id, "update_issue").await
+    let payload = build_update_issue(&args)?;
+    let fields = requested_update_fields(&args);
+    let before = unwrap_issue(
+        app.client
+            .get_issue(args.issue_id, &["watchers".to_string()])
+            .await?,
+    );
+    app.client.update_issue(args.issue_id, &payload).await?;
+    let mut warnings = Vec::new();
+    let after = match app
+        .client
+        .get_issue(args.issue_id, &["watchers".to_string()])
+        .await
+    {
+        Ok(value) => Some(unwrap_issue(value)),
+        Err(error) => {
+            warnings.push(format!(
+                "write succeeded but the issue could not be re-read: {error}"
+            ));
+            None
+        }
+    };
+    Ok(short_issue_result(
+        args.issue_id,
+        &before,
+        after.as_ref(),
+        &fields,
+        warnings,
+    ))
 }
 
 async fn list_projects(app: &App, args: Value) -> Result<Value> {
@@ -223,7 +260,9 @@ async fn read_issue(app: &App, args: Value) -> Result<Value> {
         None => Vec::new(),
     };
     let response = app.client.get_issue(args.issue_id, &include).await?;
-    Ok(unwrap_issue(response))
+    let mut issue = unwrap_issue(response);
+    sanitize_issue_journals(&mut issue, args.notes_only.unwrap_or(false));
+    Ok(issue)
 }
 
 async fn list_time_entries(app: &App, args: Value) -> Result<Value> {
@@ -231,8 +270,7 @@ async fn list_time_entries(app: &App, args: Value) -> Result<Value> {
     validate_time_range(args.from.as_deref(), args.to.as_deref())?;
     let limit = validate_limit(args.limit)?;
     let offset = args.offset.unwrap_or(0);
-
-    if args.from.is_some() || args.to.is_some() {
+    let mut response = if args.from.is_some() || args.to.is_some() {
         let mut query = Vec::new();
         if let Some(issue_id) = args.issue_id {
             ensure_positive("issue_id", issue_id)?;
@@ -247,17 +285,13 @@ async fn list_time_entries(app: &App, args: Value) -> Result<Value> {
             .skip(offset as usize)
             .take(limit as usize)
             .collect();
-        return Ok(compact_time_entry_rows(
-            &page,
-            total,
-            offset as usize,
-            limit as usize,
-        ));
-    }
-
-    let query = build_time_entry_query(&args)?;
-    let response = app.client.list_time_entries(&query).await?;
-    Ok(compact_time_entries(response))
+        compact_time_entry_rows(&page, total, offset as usize, limit as usize)
+    } else {
+        let query = build_time_entry_query(&args)?;
+        compact_time_entries(app.client.list_time_entries(&query).await?)
+    };
+    enrich_issue_subjects(app, &mut response).await;
+    Ok(response)
 }
 
 async fn get_time_summary(app: &App, args: Value) -> Result<Value> {
@@ -267,7 +301,16 @@ async fn get_time_summary(app: &App, args: Value) -> Result<Value> {
     let mut query = Vec::new();
     push_time_id_filters(&mut query, args.user_id, args.project_id, args.activity_id)?;
     let entries = fetch_all_time_entries(app, &query, Some(&args.from), Some(&args.to)).await?;
-    summarize_time_entries(&args.from, &args.to, &group_by, &entries)
+    let subjects = if group_by == "issue" {
+        let ids: Vec<u64> = entries
+            .iter()
+            .filter_map(|e| e.pointer("/issue/id").and_then(Value::as_u64))
+            .collect();
+        fetch_issue_subjects(app, &ids).await
+    } else {
+        BTreeMap::new()
+    };
+    summarize_time_entries(&args.from, &args.to, &group_by, &entries, &subjects)
 }
 
 async fn log_time(app: &App, args: Value) -> Result<Value> {
@@ -353,11 +396,65 @@ async fn delete_issue_note(app: &App, args: Value) -> Result<Value> {
     }))
 }
 
+async fn bulk_update_issues(app: &App, args: Value) -> Result<Value> {
+    let args: BulkUpdateArgs = parse_args("bulk_update_issues", args)?;
+    if args.updates.is_empty() || args.updates.len() > 20 {
+        return Err(Error::validation(
+            "updates must contain 1 to 20 issue updates",
+        ));
+    }
+    let mut results = Vec::new();
+    let mut succeeded = 0usize;
+    for item in args.updates {
+        let issue_id = item.issue_id;
+        match apply_update_issue(app, item).await {
+            Ok(result) => {
+                succeeded += 1;
+                results.push(json!({"issue_id": issue_id, "ok": true, "result": result}));
+            }
+            Err(error) => {
+                results.push(json!({"issue_id": issue_id, "ok": false, "error": error.to_string()}))
+            }
+        }
+    }
+    let failed = results.len() - succeeded;
+    Ok(json!({"results": results, "succeeded": succeeded, "failed": failed}))
+}
+
+async fn get_attachment(app: &App, args: Value) -> Result<Value> {
+    let args: GetAttachmentArgs = parse_args("get_attachment", args)?;
+    ensure_positive("attachment_id", args.attachment_id)?;
+    let (meta, bytes, content_type) = app.client.get_attachment(args.attachment_id).await?;
+    let filename = meta.get("filename").and_then(Value::as_str).unwrap_or("");
+    let mime = if content_type.is_empty() {
+        meta.get("content_type")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream")
+            .to_string()
+    } else {
+        content_type
+    };
+    if mime.to_ascii_lowercase().starts_with("image/") {
+        return Ok(
+            json!({"__mcp_content":[{"type":"image","data":base64::engine::general_purpose::STANDARD.encode(&bytes),"mimeType":mime}]}),
+        );
+    }
+    let is_text = mime.to_ascii_lowercase().starts_with("text/")
+        || ["json", "xml", "csv", "yaml", "yml", "md", "txt", "log"]
+            .iter()
+            .any(|ext| filename.to_ascii_lowercase().ends_with(&format!(".{ext}")));
+    if is_text && let Ok(text) = String::from_utf8(bytes.clone()) {
+        return Ok(json!({"__mcp_content":[{"type":"text","text":text}]}));
+    }
+    Ok(
+        json!({"attachment":meta,"encoding":"base64","data_base64":base64::engine::general_purpose::STANDARD.encode(&bytes)}),
+    )
+}
+
 async fn transition_issue(app: &App, args: Value) -> Result<Value> {
     let args: TransitionArgs = parse_args("transition_issue", args)?;
     ensure_positive("issue_id", args.issue_id)?;
     ensure_positive("status_id", args.status_id)?;
-
     let notes = match &args.notes {
         Some(notes) => Some(validate_non_empty("notes", notes)?),
         None => None,
@@ -366,7 +463,11 @@ async fn transition_issue(app: &App, args: Value) -> Result<Value> {
     if private_notes && notes.is_none() {
         return Err(Error::validation("private_notes requires notes"));
     }
-
+    let before = unwrap_issue(
+        app.client
+            .get_issue(args.issue_id, &["watchers".to_string()])
+            .await?,
+    );
     app.client
         .transition_issue(
             args.issue_id,
@@ -375,13 +476,44 @@ async fn transition_issue(app: &App, args: Value) -> Result<Value> {
             private_notes,
         )
         .await?;
-    refetch_issue(app, args.issue_id, "transition_issue").await
+    let mut fields = vec![("status_id", json!(args.status_id))];
+    if let Some(notes) = &notes {
+        fields.push(("notes", json!(notes)));
+    }
+    if args.private_notes.is_some() {
+        fields.push(("private_notes", json!(private_notes)));
+    }
+    let mut warnings = Vec::new();
+    let after = match app
+        .client
+        .get_issue(args.issue_id, &["watchers".to_string()])
+        .await
+    {
+        Ok(value) => Some(unwrap_issue(value)),
+        Err(error) => {
+            warnings.push(format!(
+                "write succeeded but the issue could not be re-read: {error}"
+            ));
+            None
+        }
+    };
+    Ok(short_issue_result(
+        args.issue_id,
+        &before,
+        after.as_ref(),
+        &fields,
+        warnings,
+    ))
 }
 
 async fn find_issues(app: &App, args: Value) -> Result<Value> {
     let args: FindIssuesArgs = parse_args("find_issues", args)?;
     let query = build_issue_query(&args)?;
-    app.client.find_issues(&query).await
+    let mut response = app.client.find_issues(&query).await?;
+    if let Some(fields) = &args.fields {
+        project_issue_fields(&mut response, fields)?;
+    }
+    Ok(response)
 }
 
 async fn search(app: &App, args: Value) -> Result<Value> {
@@ -421,9 +553,23 @@ async fn add_attachment(app: &App, args: Value) -> Result<Value> {
 }
 
 async fn get_project_versions(app: &App, args: Value) -> Result<Value> {
-    let args: ProjectArgs = parse_args("get_project_versions", args)?;
+    let args: ProjectVersionArgs = parse_args("get_project_versions", args)?;
     ensure_positive("project_id", args.project_id)?;
-    app.client.get_project_versions(args.project_id).await
+    let status = match args.status.as_deref() {
+        None => None,
+        Some(value) => {
+            let value = value.trim().to_ascii_lowercase();
+            if !matches!(value.as_str(), "open" | "locked" | "closed") {
+                return Err(Error::validation(
+                    "status must be one of open, locked or closed",
+                ));
+            }
+            Some(value)
+        }
+    };
+    app.client
+        .get_project_versions(args.project_id, status.as_deref())
+        .await
 }
 
 async fn get_project_categories(app: &App, args: Value) -> Result<Value> {
@@ -496,6 +642,144 @@ async fn get_metadata(app: &App, args: Value) -> Result<Value> {
     }))
 }
 
+fn requested_update_fields(args: &UpdateIssueArgs) -> Vec<(&'static str, Value)> {
+    let mut v = Vec::new();
+    if let Some(x) = &args.subject {
+        v.push(("subject", json!(x)));
+    }
+    if let Some(x) = &args.description {
+        v.push(("description", json!(x)));
+    }
+    if let Some(x) = args.tracker_id {
+        v.push(("tracker_id", json!(x)));
+    }
+    if let Some(x) = args.status_id {
+        v.push(("status_id", json!(x)));
+    }
+    if let Some(x) = args.priority_id {
+        v.push(("priority_id", json!(x)));
+    }
+    if let Some(x) = args.assigned_to_id {
+        v.push(("assigned_to_id", json!(x)));
+    }
+    if let Some(x) = &args.start_date {
+        v.push(("start_date", json!(x)));
+    }
+    if let Some(x) = &args.due_date {
+        v.push(("due_date", json!(x)));
+    }
+    if let Some(x) = args.parent_issue_id {
+        v.push(("parent_issue_id", json!(x)));
+    }
+    if let Some(x) = args.fixed_version_id {
+        v.push(("fixed_version_id", json!(x)));
+    }
+    if let Some(x) = args.category_id {
+        v.push(("category_id", json!(x)));
+    }
+    if let Some(x) = args.estimated_hours {
+        v.push(("estimated_hours", json!(x)));
+    }
+    if let Some(x) = args.done_ratio {
+        v.push(("done_ratio", json!(x)));
+    }
+    if let Some(x) = &args.custom_fields {
+        v.push(("custom_fields", json!(x)));
+    }
+    if let Some(x) = &args.watcher_user_ids {
+        v.push(("watcher_user_ids", json!(x)));
+    }
+    if let Some(x) = args.is_private {
+        v.push(("is_private", json!(x)));
+    }
+    if let Some(x) = &args.notes {
+        v.push(("notes", json!(x)));
+    }
+    if let Some(x) = args.private_notes {
+        v.push(("private_notes", json!(x)));
+    }
+    v
+}
+
+fn issue_field_value(issue: &Value, field: &str) -> Value {
+    let nested = match field {
+        "tracker_id" => Some("tracker"),
+        "status_id" => Some("status"),
+        "priority_id" => Some("priority"),
+        "assigned_to_id" => Some("assigned_to"),
+        "parent_issue_id" => Some("parent"),
+        "fixed_version_id" => Some("fixed_version"),
+        "category_id" => Some("category"),
+        _ => None,
+    };
+    if let Some(key) = nested {
+        return issue
+            .pointer(&format!("/{key}/id"))
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+    if field == "watcher_user_ids" {
+        return Value::Array(
+            issue
+                .get("watchers")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|w| w.pointer("/id").and_then(Value::as_u64))
+                        .map(|id| json!(id))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
+    }
+    issue.get(field).cloned().unwrap_or(Value::Null)
+}
+
+fn comparable(field: &str, value: &Value) -> Value {
+    if field.ends_with("_date") && value == &json!("") {
+        return Value::Null;
+    }
+    value.clone()
+}
+
+fn short_issue_result(
+    id: u64,
+    before: &Value,
+    after: Option<&Value>,
+    fields: &[(&str, Value)],
+    mut warnings: Vec<String>,
+) -> Value {
+    let mut changes = Map::new();
+    for (field, requested) in fields {
+        let before_value = issue_field_value(before, field);
+        let after_value = if matches!(*field, "notes" | "private_notes") {
+            requested.clone()
+        } else {
+            after
+                .map(|a| issue_field_value(a, field))
+                .unwrap_or(Value::Null)
+        };
+        if !matches!(*field, "notes" | "private_notes") && after.is_some() {
+            let ok = match *field {
+                "custom_fields" | "watcher_user_ids" => true,
+                _ => comparable(field, requested) == comparable(field, &after_value),
+            };
+            if !ok {
+                warnings.push(format!(
+                    "{}: requested {}, but Redmine returned {}",
+                    field, requested, after_value
+                ));
+            }
+        }
+        changes.insert(
+            field.to_string(),
+            json!({"before":before_value,"after":after_value}),
+        );
+    }
+    let source = after.unwrap_or(before);
+    json!({"id":id,"subject":source.get("subject").cloned().unwrap_or(Value::Null),"updated_on":source.get("updated_on").cloned().unwrap_or(Value::Null),"changes":changes,"warnings":warnings})
+}
+
 async fn refetch_issue(app: &App, issue_id: u64, action: &str) -> Result<Value> {
     match app.client.get_issue(issue_id, &[]).await {
         Ok(value) => Ok(unwrap_issue(value)),
@@ -528,9 +812,17 @@ struct ProjectArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ProjectVersionArgs {
+    project_id: u64,
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadIssueArgs {
     issue_id: u64,
     include: Option<Vec<String>>,
+    notes_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -602,6 +894,18 @@ struct DeleteNoteArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BulkUpdateArgs {
+    updates: Vec<UpdateIssueArgs>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetAttachmentArgs {
+    attachment_id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransitionArgs {
     issue_id: u64,
     status_id: u64,
@@ -647,6 +951,7 @@ struct LogTimeArgs {
 #[serde(deny_unknown_fields)]
 struct UpdateTimeEntryArgs {
     time_entry_id: u64,
+    issue_id: Option<u64>,
     hours: Option<f64>,
     activity_id: Option<u64>,
     spent_on: Option<String>,
@@ -688,6 +993,14 @@ struct FindIssuesArgs {
     project_id: Option<u64>,
     tracker_id: Option<u64>,
     status_id: Option<StatusFilter>,
+    status_ids: Option<Vec<StatusFilter>>,
+    issue_ids: Option<Vec<u64>>,
+    fixed_version_id: Option<u64>,
+    parent_id: Option<u64>,
+    due_from: Option<String>,
+    due_to: Option<String>,
+    updated_to: Option<String>,
+    fields: Option<Vec<String>>,
     assigned_to_id: Option<AssigneeFilter>,
     author_id: Option<u64>,
     subject: Option<String>,
@@ -907,6 +1220,10 @@ fn build_time_entry(args: &LogTimeArgs) -> Result<Value> {
 fn build_time_entry_update(args: &UpdateTimeEntryArgs) -> Result<Value> {
     let mut entry = Map::new();
 
+    if let Some(issue_id) = args.issue_id {
+        ensure_positive("issue_id", issue_id)?;
+        entry.insert("issue_id".to_string(), json!(issue_id));
+    }
     if let Some(hours) = args.hours {
         entry.insert("hours".to_string(), time_entry_hours(hours)?);
     }
@@ -1010,10 +1327,70 @@ fn entry_in_time_range(entry: &Value, from: Option<&str>, to: Option<&str>) -> b
 
 fn validate_group_by(value: &str) -> Result<String> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "day" | "issue" => Ok(value.trim().to_ascii_lowercase()),
+        "day" | "issue" | "user" | "activity" => Ok(value.trim().to_ascii_lowercase()),
         other => Err(Error::validation(format!(
-            "group_by must be day or issue (got {other:?})"
+            "group_by must be day, issue, user or activity (got {other:?})"
         ))),
+    }
+}
+
+async fn fetch_issue_subjects(app: &App, ids: &[u64]) -> BTreeMap<u64, String> {
+    let mut unique: BTreeSet<u64> = ids.iter().copied().collect();
+    let mut out = BTreeMap::new();
+    while !unique.is_empty() {
+        let chunk: Vec<u64> = unique.iter().copied().take(100).collect();
+        for id in &chunk {
+            unique.remove(id);
+        }
+        let query = vec![
+            (
+                "issue_id".to_string(),
+                chunk
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            ("status_id".to_string(), "*".to_string()),
+            ("limit".to_string(), "100".to_string()),
+        ];
+        if let Ok(response) = app.client.find_issues(&query).await
+            && let Some(issues) = response.get("issues").and_then(Value::as_array)
+        {
+            for issue in issues {
+                if let (Some(id), Some(subject)) = (
+                    issue.get("id").and_then(Value::as_u64),
+                    issue.get("subject").and_then(Value::as_str),
+                ) {
+                    out.insert(id, subject.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn enrich_issue_subjects(app: &App, response: &mut Value) {
+    let Some(rows) = response
+        .get_mut("time_entries")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let ids: Vec<u64> = rows
+        .iter()
+        .filter_map(|r| r.get("issue_id").and_then(Value::as_u64))
+        .collect();
+    let subjects = fetch_issue_subjects(app, &ids).await;
+    for row in rows {
+        if let Some(id) = row.get("issue_id").and_then(Value::as_u64)
+            && let Some(object) = row.as_object_mut()
+        {
+            object.insert(
+                "issue_subject".to_string(),
+                subjects.get(&id).map(|s| json!(s)).unwrap_or(Value::Null),
+            );
+        }
     }
 }
 
@@ -1122,58 +1499,142 @@ fn summarize_time_entries(
     to: &str,
     group_by: &str,
     entries: &[Value],
+    subjects: &BTreeMap<u64, String>,
 ) -> Result<Value> {
     let mut total = 0.0;
     let mut days: BTreeMap<String, (f64, u64)> = BTreeMap::new();
     let mut issues: BTreeMap<Option<u64>, (f64, u64)> = BTreeMap::new();
-
+    let mut users: BTreeMap<Option<u64>, (String, f64, u64)> = BTreeMap::new();
+    let mut activities: BTreeMap<Option<u64>, (String, f64, u64)> = BTreeMap::new();
     for entry in entries {
         let hours = entry.get("hours").and_then(Value::as_f64).unwrap_or(0.0);
         total += hours;
-        if group_by == "day" {
-            let day = entry
-                .get("spent_on")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let slot = days.entry(day).or_insert((0.0, 0));
-            slot.0 += hours;
-            slot.1 += 1;
-        } else {
-            let issue_id = entry.pointer("/issue/id").and_then(Value::as_u64);
-            let slot = issues.entry(issue_id).or_insert((0.0, 0));
-            slot.0 += hours;
-            slot.1 += 1;
+        match group_by {
+            "day" => {
+                let day = entry
+                    .get("spent_on")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let s = days.entry(day).or_insert((0.0, 0));
+                s.0 += hours;
+                s.1 += 1;
+            }
+            "issue" => {
+                let id = entry.pointer("/issue/id").and_then(Value::as_u64);
+                let s = issues.entry(id).or_insert((0.0, 0));
+                s.0 += hours;
+                s.1 += 1;
+            }
+            "user" => {
+                let id = entry.pointer("/user/id").and_then(Value::as_u64);
+                let name = entry
+                    .pointer("/user/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let s = users.entry(id).or_insert((name, 0.0, 0));
+                s.1 += hours;
+                s.2 += 1;
+            }
+            _ => {
+                let id = entry.pointer("/activity/id").and_then(Value::as_u64);
+                let name = entry
+                    .pointer("/activity/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let s = activities.entry(id).or_insert((name, 0.0, 0));
+                s.1 += hours;
+                s.2 += 1;
+            }
         }
     }
-
-    let rows: Vec<Value> = if group_by == "day" {
-        days.into_iter()
-            .map(|(spent_on, (hours, entries))| {
-                json!({ "spent_on": spent_on, "hours": hours, "entries": entries })
-            })
-            .collect()
-    } else {
-        issues
-            .into_iter()
-            .map(|(issue_id, (hours, entries))| {
-                json!({ "issue_id": issue_id, "hours": hours, "entries": entries })
-            })
-            .collect()
+    let rows: Vec<Value> = match group_by {
+        "day" => days.into_iter().map(|(d,(h,e))| json!({"spent_on":d,"hours":h,"entries":e})).collect(),
+        "issue" => issues.into_iter().map(|(id,(h,e))| json!({"issue_id":id,"issue_subject":id.and_then(|i|subjects.get(&i)).cloned(),"hours":h,"entries":e})).collect(),
+        "user" => users.into_iter().map(|(id,(n,h,e))| json!({"user_id":id,"user_name":n,"hours":h,"entries":e})).collect(),
+        _ => activities.into_iter().map(|(id,(n,h,e))| json!({"activity_id":id,"activity_name":n,"hours":h,"entries":e})).collect(),
     };
-
     let total_hours = serde_json::Number::from_f64(total)
         .map(Value::Number)
         .unwrap_or_else(|| json!(0.0));
+    Ok(
+        json!({"from":from,"to":to,"group_by":group_by,"total_hours":total_hours,"total_entries":entries.len(),"rows":rows}),
+    )
+}
 
-    Ok(json!({
-        "from": from,
-        "to": to,
-        "group_by": group_by,
-        "total_hours": total_hours,
-        "total_entries": entries.len(),
-        "rows": rows,
-    }))
+fn status_filter_value(status: &StatusFilter) -> Result<String> {
+    match status {
+        StatusFilter::Id(id) => {
+            ensure_positive("status_id", *id)?;
+            Ok(id.to_string())
+        }
+        StatusFilter::Keyword(keyword) => match keyword.to_ascii_lowercase().as_str() {
+            "open" | "closed" | "*" => Ok(keyword.to_ascii_lowercase()),
+            other => Err(Error::validation(format!(
+                "status_id keyword must be open, closed or * (got {other:?})"
+            ))),
+        },
+    }
+}
+
+fn project_issue_fields(response: &mut Value, fields: &[String]) -> Result<()> {
+    if fields.is_empty() || fields.len() > 100 || fields.iter().any(|f| f.trim().is_empty()) {
+        return Err(Error::validation(
+            "fields must contain 1 to 100 non-empty names",
+        ));
+    }
+    let wanted: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
+    if let Some(issues) = response.get_mut("issues").and_then(Value::as_array_mut) {
+        for issue in issues {
+            if let Some(object) = issue.as_object_mut() {
+                object.retain(|key, _| wanted.contains(key.as_str()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_issue_journals(issue: &mut Value, notes_only: bool) {
+    let Some(journals) = issue.get_mut("journals").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if notes_only {
+        journals.retain(|j| {
+            j.get("notes")
+                .and_then(Value::as_str)
+                .is_some_and(|n| !n.trim().is_empty())
+        });
+        for journal in journals {
+            if let Some(object) = journal.as_object_mut() {
+                object.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "id" | "user" | "notes" | "created_on" | "private_notes"
+                    )
+                });
+            }
+        }
+        return;
+    }
+    for journal in journals {
+        let Some(details) = journal.get_mut("details").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for detail in details {
+            let Some(object) = detail.as_object_mut() else {
+                continue;
+            };
+            if object.get("property").and_then(Value::as_str) == Some("attr")
+                && object.get("name").and_then(Value::as_str) == Some("description")
+            {
+                object.remove("old_value");
+                object.remove("new_value");
+                object.insert("changed".to_string(), json!(true));
+            }
+        }
+    }
 }
 
 fn build_issue_query(args: &FindIssuesArgs) -> Result<Vec<(String, String)>> {
@@ -1182,37 +1643,57 @@ fn build_issue_query(args: &FindIssuesArgs) -> Result<Vec<(String, String)>> {
             "use either subject (exact) or subject_contains (substring), not both",
         ));
     }
-
+    if args.status_id.is_some() && args.status_ids.is_some() {
+        return Err(Error::validation(
+            "use either status_id or status_ids, not both",
+        ));
+    }
     let mut query = Vec::new();
-
-    if let Some(id) = args.project_id {
-        ensure_positive("project_id", id)?;
-        query.push(("project_id".to_string(), id.to_string()));
+    let mut has_status = false;
+    if let Some(ids) = &args.issue_ids {
+        if ids.is_empty() || ids.len() > 100 {
+            return Err(Error::validation("issue_ids must contain 1 to 100 ids"));
+        }
+        for id in ids {
+            ensure_positive("issue_ids[]", *id)?;
+        }
+        query.push((
+            "issue_id".to_string(),
+            ids.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
+        ));
     }
-    if let Some(id) = args.tracker_id {
-        ensure_positive("tracker_id", id)?;
-        query.push(("tracker_id".to_string(), id.to_string()));
-    }
-    if let Some(id) = args.author_id {
-        ensure_positive("author_id", id)?;
-        query.push(("author_id".to_string(), id.to_string()));
+    for (name, value) in [
+        ("project_id", args.project_id),
+        ("tracker_id", args.tracker_id),
+        ("fixed_version_id", args.fixed_version_id),
+        ("parent_id", args.parent_id),
+        ("author_id", args.author_id),
+    ] {
+        if let Some(id) = value {
+            ensure_positive(name, id)?;
+            query.push((name.to_string(), id.to_string()));
+        }
     }
     if let Some(status) = &args.status_id {
-        let value = match status {
-            StatusFilter::Id(id) => {
-                ensure_positive("status_id", *id)?;
-                id.to_string()
-            }
-            StatusFilter::Keyword(keyword) => match keyword.to_ascii_lowercase().as_str() {
-                "open" | "closed" | "*" => keyword.to_ascii_lowercase(),
-                other => {
-                    return Err(Error::validation(format!(
-                        "status_id keyword must be one of open, closed or * (got {other:?})"
-                    )));
-                }
-            },
-        };
-        query.push(("status_id".to_string(), value));
+        query.push(("status_id".to_string(), status_filter_value(status)?));
+        has_status = true;
+    }
+    if let Some(statuses) = &args.status_ids {
+        if statuses.is_empty() {
+            return Err(Error::validation("status_ids must not be empty"));
+        }
+        query.push((
+            "status_id".to_string(),
+            statuses
+                .iter()
+                .map(status_filter_value)
+                .collect::<Result<Vec<_>>>()?
+                .join(","),
+        ));
+        has_status = true;
+    }
+    if args.issue_ids.is_some() && !has_status {
+        query.push(("status_id".to_string(), "*".to_string()));
     }
     if let Some(assignee) = &args.assigned_to_id {
         let value = match assignee {
@@ -1220,39 +1701,80 @@ fn build_issue_query(args: &FindIssuesArgs) -> Result<Vec<(String, String)>> {
                 ensure_positive("assigned_to_id", *id)?;
                 id.to_string()
             }
-            AssigneeFilter::Keyword(keyword) => {
-                if keyword.eq_ignore_ascii_case("me") {
-                    "me".to_string()
-                } else {
-                    return Err(Error::validation(format!(
-                        "assigned_to_id keyword must be me (got {keyword:?}); use a numeric user id otherwise"
-                    )));
-                }
+            AssigneeFilter::Keyword(keyword) if keyword.eq_ignore_ascii_case("me") => {
+                "me".to_string()
+            }
+            AssigneeFilter::Keyword(_) => {
+                return Err(Error::validation(
+                    "assigned_to_id keyword must be me or a numeric id",
+                ));
             }
         };
         query.push(("assigned_to_id".to_string(), value));
     }
     if let Some(subject) = &args.subject {
-        let subject = validate_non_empty("subject", subject)?;
-        query.push(("subject".to_string(), subject));
+        query.push((
+            "subject".to_string(),
+            validate_non_empty("subject", subject)?,
+        ));
     }
     if let Some(subject) = &args.subject_contains {
-        let subject = validate_non_empty("subject_contains", subject)?;
-        // Redmine's "~" operator means "contains".
-        query.push(("subject".to_string(), format!("~{subject}")));
+        query.push((
+            "subject".to_string(),
+            format!("~{}", validate_non_empty("subject_contains", subject)?),
+        ));
     }
-    if let Some(date) = &args.updated_since {
-        validate_date("updated_since", date)?;
-        query.push(("updated_on".to_string(), format!(">={date}")));
+    let due_range = date_range(
+        "due_from",
+        args.due_from.as_deref(),
+        "due_to",
+        args.due_to.as_deref(),
+    )?;
+    if let Some(value) = due_range {
+        query.push(("due_date".to_string(), value));
+    }
+    let updated_range = date_range(
+        "updated_since",
+        args.updated_since.as_deref(),
+        "updated_to",
+        args.updated_to.as_deref(),
+    )?;
+    if let Some(value) = updated_range {
+        query.push(("updated_on".to_string(), value));
     }
     if let Some(sort) = &args.sort {
-        let sort = validate_sort(sort)?;
-        query.push(("sort".to_string(), sort));
+        query.push(("sort".to_string(), validate_sort(sort)?));
     }
-
     query.push(("limit".to_string(), validate_limit(args.limit)?.to_string()));
     query.push(("offset".to_string(), args.offset.unwrap_or(0).to_string()));
     Ok(query)
+}
+
+fn date_range(
+    name_from: &str,
+    from: Option<&str>,
+    name_to: &str,
+    to: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(date) = from {
+        validate_date(name_from, date)?;
+    }
+    if let Some(date) = to {
+        validate_date(name_to, date)?;
+    }
+    if let (Some(f), Some(t)) = (from, to)
+        && f > t
+    {
+        return Err(Error::validation(format!(
+            "{name_from} must be on or before {name_to}"
+        )));
+    }
+    Ok(match (from, to) {
+        (Some(f), Some(t)) => Some(format!("><{f}|{t}")),
+        (Some(f), None) => Some(format!(">={f}")),
+        (None, Some(t)) => Some(format!("<={t}")),
+        (None, None) => None,
+    })
 }
 
 fn build_search_query(args: &SearchArgs) -> Result<Vec<(String, String)>> {
@@ -1926,23 +2448,12 @@ fn read_issue_spec() -> Value {
     json!({
         "name": "read_issue",
         "title": "Read issue",
-        "description": "Read a single issue by id. Use include=[\"journals\"] to fetch comments and history, [\"attachments\"] for attachment metadata, or [\"allowed_statuses\"] to discover which status transitions the workflow allows.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "issue_id": id_prop("Issue id."),
-                "include": {
-                    "type": "array",
-                    "description": "Optional related data to embed in the response.",
-                    "items": {
-                        "type": "string",
-                        "enum": ["journals", "relations", "attachments", "children", "changesets", "allowed_statuses"]
-                    }
-                }
-            },
-            "required": ["issue_id"],
-            "additionalProperties": false
-        },
+        "description": "Read an issue by id. With include=journals, description diffs omit the old/new text by default; notes_only returns only comment journals.",
+        "inputSchema": {"type":"object","properties":{
+            "issue_id": id_prop("Issue id."),
+            "include": {"type":"array","items":{"type":"string","enum":["journals","relations","attachments","children","changesets","allowed_statuses"]}},
+            "notes_only": {"type":"boolean","description":"With include=journals, return only comments and omit journal details."}
+        },"required":["issue_id"],"additionalProperties":false},
         "annotations": read_annotations()
     })
 }
@@ -1982,9 +2493,9 @@ fn get_time_summary_spec() -> Value {
                 "to": date_prop("End date (YYYY-MM-DD)."),
                 "group_by": {
                     "type": "string",
-                    "enum": ["day", "issue"],
+                    "enum": ["day", "issue", "user", "activity"],
                     "default": "day",
-                    "description": "Group rows by day or issue."
+                    "description": "Group rows by day, issue, user or activity."
                 },
                 "project_id": id_prop("Filter by project id."),
                 "user_id": id_prop("Filter by user id."),
@@ -2051,6 +2562,49 @@ fn delete_issue_note_spec() -> Value {
     })
 }
 
+fn bulk_update_issues_spec() -> Value {
+    let item_props = update_issue_spec()["inputSchema"]["properties"].clone();
+    json!({
+        "name": "bulk_update_issues",
+        "title": "Bulk update issues",
+        "description": "Apply up to 20 updates. Each update accepts the same fields as update_issue. Processing continues if one fails; results are returned per issue. WARNING: writes to the configured Redmine instance; confirm the exact list first.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "updates": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "properties": item_props,
+                        "required": ["issue_id"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["updates"],
+            "additionalProperties": false
+        },
+        "annotations": write_annotations(true, false)
+    })
+}
+
+fn get_attachment_spec() -> Value {
+    json!({
+        "name": "get_attachment",
+        "title": "Get attachment",
+        "description": "Download an attachment from the configured Redmine only (up to 10 MiB). Images are returned as MCP image content, text as text, other types as metadata plus base64 data.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "attachment_id": id_prop("Attachment id.") },
+            "required": ["attachment_id"],
+            "additionalProperties": false
+        },
+        "annotations": read_annotations()
+    })
+}
+
 fn transition_issue_spec() -> Value {
     json!({
         "name": "transition_issue",
@@ -2075,36 +2629,28 @@ fn find_issues_spec() -> Value {
     json!({
         "name": "find_issues",
         "title": "Find issues",
-        "description": "Search issues with Redmine filters and pagination. Text search: use subject_contains (Redmine's subject=~... operator). Returns {issues, total_count, offset, limit}.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": id_prop("Filter by project id."),
-                "tracker_id": id_prop("Filter by tracker id."),
-                "status_id": {
-                    "description": "Filter by status: an id, or open, closed or * (all). Defaults to Redmine's default (open).",
-                    "oneOf": [
-                        { "type": "integer", "minimum": 1 },
-                        { "type": "string", "enum": ["open", "closed", "*"] }
-                    ]
-                },
-                "assigned_to_id": {
-                    "description": "Filter by assignee: a user id or \"me\".",
-                    "oneOf": [
-                        { "type": "integer", "minimum": 1 },
-                        { "type": "string", "enum": ["me"] }
-                    ]
-                },
-                "author_id": id_prop("Filter by author user id."),
-                "subject": { "type": "string", "minLength": 1, "description": "Exact subject match." },
-                "subject_contains": { "type": "string", "minLength": 1, "description": "Substring of the subject (Redmine ~ operator). Use this for text search." },
-                "updated_since": date_prop("Only issues updated on or after this date (YYYY-MM-DD)."),
-                "sort": { "type": "string", "description": "Redmine sort expression, for example \"updated_on:desc\" or \"priority:desc,id\"." },
-                "limit": limit_prop(),
-                "offset": offset_prop()
-            },
-            "additionalProperties": false
-        },
+        "description": "Search issues with Redmine filters and pagination. issue_ids reads up to 100 issues; fields projects top-level issue fields.",
+        "inputSchema": {"type":"object","properties":{
+            "issue_ids": {"type":"array","maxItems":100,"items":{"type":"integer","minimum":1},"description":"Read several issues by id (closed included unless status filter is supplied)."},
+            "fields": {"type":"array","maxItems":100,"items":{"type":"string","minLength":1},"description":"Return only these top-level fields per issue."},
+            "project_id": id_prop("Filter by project id."),
+            "tracker_id": id_prop("Filter by tracker id."),
+            "status_id": {"description":"Filter by status.","oneOf":[{"type":"integer","minimum":1},{"type":"string","enum":["open","closed","*"]}]},
+            "status_ids": {"type":"array","items":{"oneOf":[{"type":"integer","minimum":1},{"type":"string","enum":["open","closed","*"]}]},"description":"Several statuses at once; cannot combine with status_id."},
+            "assigned_to_id": {"description":"Filter by assignee: user id or me.","oneOf":[{"type":"integer","minimum":1},{"type":"string","enum":["me"]}]},
+            "author_id": id_prop("Filter by author user id."),
+            "fixed_version_id": id_prop("Filter by target version id."),
+            "parent_id": id_prop("Filter by parent issue id."),
+            "due_from": date_prop("Due date on or after this date."),
+            "due_to": date_prop("Due date on or before this date."),
+            "updated_since": date_prop("Only issues updated on or after this date."),
+            "updated_to": date_prop("Only issues updated on or before this date."),
+            "subject": {"type":"string","minLength":1,"description":"Exact subject match."},
+            "subject_contains": {"type":"string","minLength":1,"description":"Substring of the subject."},
+            "sort": {"type":"string"},
+            "limit": limit_prop(),
+            "offset": offset_prop()
+        },"additionalProperties":false},
         "annotations": read_annotations()
     })
 }
@@ -2209,6 +2755,7 @@ fn update_time_entry_spec() -> Value {
             "type": "object",
             "properties": {
                 "time_entry_id": id_prop("Time entry id."),
+                "issue_id": id_prop("Move the time entry to this issue id."),
                 "hours": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -2312,14 +2859,10 @@ fn get_project_versions_spec() -> Value {
         "name": "get_project_versions",
         "title": "Get project versions",
         "description": "List a project's versions (milestones). Use the ids in fixed_version_id.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_id": id_prop("Project id.")
-            },
-            "required": ["project_id"],
-            "additionalProperties": false
-        },
+        "inputSchema": {"type":"object","properties":{
+            "project_id": id_prop("Project id."),
+            "status": {"type":"string","enum":["open","locked","closed"],"description":"Filter versions by status."}
+        },"required":["project_id"],"additionalProperties":false},
         "annotations": read_annotations()
     })
 }
@@ -2621,8 +3164,8 @@ mod tests {
     fn read_only_mode_hides_write_tools() {
         let all = specs(false);
         let reads = specs(true);
-        assert_eq!(all.len(), 23);
-        assert_eq!(reads.len(), 11);
+        assert_eq!(all.len(), 25);
+        assert_eq!(reads.len(), 12);
         assert!(
             reads
                 .iter()

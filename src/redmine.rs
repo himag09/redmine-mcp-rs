@@ -26,6 +26,8 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ATTEMPTS: usize = 3;
 /// Uploads get at least two minutes even when the normal timeout is shorter.
 const UPLOAD_TIMEOUT_FLOOR: Duration = Duration::from_secs(120);
+/// Maximum decoded attachment download (10 MiB).
+const MAX_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
 
 /// Redmine REST client shared by every tool.
 pub struct RedmineClient {
@@ -410,8 +412,64 @@ impl RedmineClient {
         self.get("projects.json", &page_query(limit, offset)).await
     }
 
-    pub async fn get_project_versions(&self, project_id: u64) -> Result<Value> {
-        self.get(&format!("projects/{project_id}/versions.json"), &[])
+    pub async fn get_attachment(&self, id: u64) -> Result<(Value, Vec<u8>, String)> {
+        let meta = self.get(&format!("attachments/{id}.json"), &[]).await?;
+        let attachment = meta
+            .get("attachment")
+            .cloned()
+            .unwrap_or_else(|| meta.clone());
+        let filesize = attachment
+            .get("filesize")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if filesize > MAX_DOWNLOAD_BYTES as u64 {
+            return Err(Error::validation(format!(
+                "attachment exceeds the {} MiB download limit",
+                MAX_DOWNLOAD_BYTES / (1024 * 1024)
+            )));
+        }
+        let content_url = attachment
+            .get("content_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::api(500, "attachment metadata has no content_url"))?;
+        let url = Url::parse(content_url)
+            .or_else(|_| self.base.join(content_url))
+            .map_err(|e| Error::config(format!("invalid attachment URL: {e}")))?;
+        let base_origin = (
+            self.base.scheme(),
+            self.base.host_str(),
+            self.base.port_or_known_default(),
+        );
+        let target_origin = (url.scheme(), url.host_str(), url.port_or_known_default());
+        if base_origin != target_origin {
+            return Err(Error::validation(
+                "refusing to download an attachment from another origin",
+            ));
+        }
+        let response = self.http.get(url).send().await?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = read_download_body(response).await?;
+        if !status.is_success() {
+            return Err(api_error(status, &bytes));
+        }
+        Ok((attachment, bytes, content_type))
+    }
+
+    pub async fn get_project_versions(
+        &self,
+        project_id: u64,
+        status: Option<&str>,
+    ) -> Result<Value> {
+        let query = status
+            .map(|status| vec![("status".to_string(), status.to_string())])
+            .unwrap_or_default();
+        self.get(&format!("projects/{project_id}/versions.json"), &query)
             .await
     }
 
@@ -500,6 +558,24 @@ fn retry_delay(response: &Response) -> Duration {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(|seconds| Duration::from_secs(seconds.min(5)))
         .unwrap_or_else(|| backoff(1))
+}
+
+async fn read_download_body(mut response: Response) -> Result<Vec<u8>> {
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_DOWNLOAD_BYTES {
+            return Err(Error::api(
+                status,
+                format!(
+                    "attachment exceeds the {} MiB download limit",
+                    MAX_DOWNLOAD_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 async fn read_body(mut response: Response) -> Result<Vec<u8>> {

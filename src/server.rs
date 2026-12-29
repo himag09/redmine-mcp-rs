@@ -92,6 +92,9 @@ impl ServerHandler for RedmineServer {
 
         match tools::call(&self.app, name, arguments).await {
             Ok(value) => {
+                if let Some(blocks) = mcp_content_blocks(&value) {
+                    return Ok(CallToolResult::success(blocks).into());
+                }
                 let text = serde_json::to_string(&value).map_err(|error| {
                     McpError::internal_error(
                         format!("failed to serialize tool result: {error}"),
@@ -107,6 +110,22 @@ impl ServerHandler for RedmineServer {
             }
         }
     }
+}
+
+fn mcp_content_blocks(value: &Value) -> Option<Vec<ContentBlock>> {
+    let items = value.get("__mcp_content")?.as_array()?;
+    let mut blocks = Vec::new();
+    for item in items {
+        match item.get("type")?.as_str()? {
+            "text" => blocks.push(ContentBlock::text(item.get("text")?.as_str()?.to_string())),
+            "image" => blocks.push(ContentBlock::image(
+                item.get("data")?.as_str()?.to_string(),
+                item.get("mimeType")?.as_str()?.to_string(),
+            )),
+            _ => return None,
+        }
+    }
+    Some(blocks)
 }
 
 fn instructions(app: &App) -> String {
@@ -156,11 +175,11 @@ mod tests {
     #[test]
     fn tools_convert_to_sdk_specs_and_respect_read_only() {
         let all = RedmineServer::new(test_app(false)).expect("server");
-        assert_eq!(all.tools.len(), 23);
+        assert_eq!(all.tools.len(), 25);
         assert!(all.tools.iter().any(|tool| tool.name.as_ref() == "search"));
 
         let read_only = RedmineServer::new(test_app(true)).expect("server");
-        assert_eq!(read_only.tools.len(), 11);
+        assert_eq!(read_only.tools.len(), 12);
         assert!(
             read_only
                 .tools
